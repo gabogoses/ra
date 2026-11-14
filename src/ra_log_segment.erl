@@ -970,8 +970,8 @@ scan_index_binary_loop(Fmt, Bin, ByteOffset, Num, LastIdx, DataOffset, Range) ->
         eof ->
             {ok, Num, DataOffset, Range};
         {ok, {Idx, _Term, EntryOffset, Length, _Crc}} ->
-            %% Detect overwrite: if Idx goes backwards, fall back to map mode
-            case Idx < LastIdx of
+            %% Detect overwrite: if Idx goes backwards or repeats, fall back to map mode
+            case Idx =< LastIdx of
                 true ->
                     {overwrites_detected, Num + 1, EntryOffset + Length,
                      update_range(Range, Idx)};
