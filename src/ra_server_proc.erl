@@ -1968,8 +1968,16 @@ follower_leader_change(Old, #state{pending_commands = Pending,
             MRef = swap_monitor(OldMRef, NewLeader),
             LeaderNode = ra_lib:ra_server_id_node(NewLeader),
             ok = aten_register(LeaderNode),
-            OldLeaderNode = ra_lib:ra_server_id_node(OldLeader),
-            _ = aten:unregister(OldLeaderNode),
+            %% Unregister the old leader's node only when it is another node:
+            %% when the monitor is re-created for the same leader (after a
+            %% noconnection DOWN), unregistering it here leaves this follower
+            %% without aten's later `down`, and its next registration is new
+            %% to aten, which answers the node's current state ("up" while
+            %% its detector lags), cancelling the election timer.
+            case ra_lib:ra_server_id_node(OldLeader) of
+                LeaderNode -> ok;
+                OldLeaderNode -> _ = aten:unregister(OldLeaderNode)
+            end,
             % leader has either changed or just been set
             ?INFO("~ts: detected a new leader ~tw in term ~b",
                   [log_id(New), NewLeader, current_term(New)]),
