@@ -148,6 +148,10 @@ all() ->
      snapshot_sender_exponential_backoff,
      snapshot_backoff_prevents_immediate_retry,
      snapshot_backoff_reset_on_nodeup,
+     commit_index_resent_ack_before_nodedown,
+     commit_index_resent_ack_before_nodeup,
+     commit_index_resent_ack_after_nodeup,
+     commit_index_resent_from_disconnected_or_backoff,
      snapshot_sender_down_triggers_pending_release_cursor
     ].
 
@@ -4476,6 +4480,97 @@ snapshot_backoff_reset_on_nodeup(_Config) ->
     State6 = ra_server:update_disconnected_peers(other_node, nodeup, State5),
     #{cluster := #{N2 := #{status := {snapshot_backoff, 2}}}} = State6,
     ok.
+
+commit_index_resent_ack_before_nodedown(_Config) ->
+    commit_index_resent_after_nodeup([ack, nodedown, nodeup]).
+
+commit_index_resent_ack_before_nodeup(_Config) ->
+    commit_index_resent_after_nodeup([nodedown, ack, nodeup]).
+
+commit_index_resent_ack_after_nodeup(_Config) ->
+    commit_index_resent_after_nodeup([nodedown, nodeup, ack]).
+
+%% A peer marked disconnected or in snapshot backoff when its node comes back
+%% may also have missed the commit index: the leader sends it again too.
+commit_index_resent_from_disconnected_or_backoff(_Config) ->
+    N1 = ?N1, N3 = ?N3,
+    N2Node = 'n2@lost',
+    N2 = {n2, N2Node},
+    Base = base_state(3, ?FUNCTION_NAME),
+    [begin
+         Cluster = #{N1 => new_peer_with(#{next_index => 4, match_index => 3}),
+                     N2 => new_peer_with(#{next_index => 4, match_index => 3,
+                                           commit_index_sent => 3,
+                                           status => Status}),
+                     N3 => new_peer_with(#{next_index => 4, match_index => 3,
+                                           commit_index_sent => 3})},
+         State0 = Base#{cluster => Cluster},
+         {State1, Rpcs} = leader_events([nodeup, tick], N2Node, no_ack, State0),
+         #{cluster := #{N2 := #{status := normal, next_index := 4,
+                                match_index := 3}}} = State1,
+         ?assertMatch([_ | _], [R || {send_rpc, To,
+                                      #append_entries_rpc{leader_commit = 3}} = R
+                                         <- Rpcs, To == N2]),
+         ?assertEqual([], [R || {send_rpc, To, _} = R <- Rpcs, To == N3])
+     end || Status <- [disconnected, {snapshot_backoff, 1}]],
+    ok.
+
+%% The leader commits index 3 and sends N2 that commit index, but the AER is
+%% lost with the link to N2's node. N2 holds entries 1-3 with its commit index
+%% at 2, and its ack of entry 3 may reach the leader before or after the leader
+%% handles the link going down and coming back (Order). Either way the leader
+%% must tell N2 its commit index again, by the next tick, and only N2.
+commit_index_resent_after_nodeup(Order) ->
+    N1 = ?N1, N3 = ?N3,
+    N2Node = 'n2@lost',
+    N2 = {n2, N2Node},
+    Ack = {N2, #append_entries_reply{term = 5, success = true,
+                                     next_index = 4,
+                                     last_index = 3, last_term = 5}},
+    Cluster = #{N1 => new_peer_with(#{next_index => 4, match_index => 3}),
+                N2 => new_peer_with(#{next_index => 4, match_index => 2,
+                                      commit_index_sent => 3}),
+                N3 => new_peer_with(#{next_index => 4, match_index => 3,
+                                      commit_index_sent => 3})},
+    State0 = (base_state(3, ?FUNCTION_NAME))#{cluster => Cluster},
+    {State1, Rpcs} = leader_events(Order ++ [tick], N2Node, Ack, State0),
+    %% the reconnection moves neither index
+    #{cluster := #{N2 := #{next_index := 4, match_index := 3}}} = State1,
+    ?assertMatch([_ | _], [R || {send_rpc, To,
+                                 #append_entries_rpc{leader_commit = 3}} = R
+                                    <- Rpcs, To == N2]),
+    %% a peer whose link never dropped is sent nothing
+    ?assertEqual([], [R || {send_rpc, To, _} = R <- Rpcs, To == N3]),
+    %% once N2 has acked what it was sent, the leader goes quiet again
+    {State2, FollowUp} = leader_events([ack], N2Node, Ack, State1),
+    ?assertMatch({_, []}, leader_events([ack, tick], N2Node, Ack, State2)),
+    ct:pal("~w: ~b AER(s) to N2", [Order, length(Rpcs ++ FollowUp)]),
+    ok.
+
+%% Drives a leader the way ra_server_proc does, and returns the send_rpc
+%% effects: N2's ack through handle_leader and the pipeline_rpcs it asks for,
+%% a node event through update_disconnected_peers, a tick through make_rpcs.
+leader_events(Events, Node, Ack, State0) ->
+    lists:foldl(
+      fun (ack, {S0, Rpcs}) ->
+              {leader, S, Effects} = ra_server:handle_leader(Ack, S0),
+              pipeline(Effects, S, Rpcs);
+          (tick, {S0, Rpcs}) ->
+              {S, Effects} = ra_server:make_rpcs(S0),
+              {S, Rpcs ++ [E || {send_rpc, _, _} = E <- Effects]};
+          (NodeEvent, {S0, Rpcs}) ->
+              {ra_server:update_disconnected_peers(Node, NodeEvent, S0), Rpcs}
+      end, {State0, []}, Events).
+
+pipeline(Effects, S0, Rpcs0) ->
+    Rpcs = Rpcs0 ++ [E || {send_rpc, _, _} = E <- Effects],
+    case lists:member({next_event, info, pipeline_rpcs}, Effects) of
+        true ->
+            {leader, S, Next} = ra_server:handle_leader(pipeline_rpcs, S0),
+            pipeline(Next, S, Rpcs);
+        false ->
+            {S0, Rpcs}
+    end.
 
 snapshot_sender_down_triggers_pending_release_cursor(_Config) ->
     %% Test that when a snapshot sender process exits normally,
