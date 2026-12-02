@@ -2577,11 +2577,19 @@ update_disconnected_peers(Node, nodeup, #{cluster := Peers} = State) ->
     State#{cluster => maps:map(
                         fun ({_, PeerNode}, #{status := disconnected} = Peer)
                               when PeerNode == Node ->
-                                Peer#{status => normal};
+                                Peer#{status => normal,
+                                      commit_index_sent => 0};
                             ({_, PeerNode}, #{status := {snapshot_backoff, _}} = Peer)
                               when PeerNode == Node ->
                                 %% Node came back up - reset backoff to allow immediate retry
-                                Peer#{status => normal};
+                                Peer#{status => normal,
+                                      commit_index_sent => 0};
+                            ({_, PeerNode}, Peer)
+                              when PeerNode == Node ->
+                                %% a commit index sent while the link was down
+                                %% or going down may never have arrived, and
+                                %% the peer's acks do not say: send it again
+                                Peer#{commit_index_sent => 0};
                             (_, Peer) ->
                                 Peer
                         end, Peers)};
