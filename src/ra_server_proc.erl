@@ -1970,6 +1970,14 @@ follower_leader_change(Old, #state{pending_commands = Pending,
         OldLeader when is_reference(OldMRef) ->
             % no change and monitor is still intact
             New;
+        OldLeader when New#state.election_timeout_set ->
+            %% No change, and no append_entries from the leader since its
+            %% monitor went down, as that would have cancelled the timeout. Do
+            %% not monitor it again yet: its node may be back with an empty
+            %% member under the same name. The monitor would hold, and aten's
+            %% `up' would then cancel the timeout, which is all that covers
+            %% the loss of the leader until it speaks.
+            New;
         undefined ->
             New;
         NewLeader ->

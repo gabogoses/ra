@@ -54,6 +54,8 @@ all_tests() ->
      disconnected_node_catches_up,
      followers_wait_when_slow_leader_node_is_back_up,
      followers_elect_leader_when_dead_one_is_back_empty,
+     followers_elect_leader_when_message_follows_the_empty_one,
+     followers_monitor_leader_again_once_it_has_spoken,
      key_metrics,
      recover_from_checkpoint,
      segment_writer_or_wal_crash_follower,
@@ -690,6 +692,29 @@ followers_wait_when_slow_leader_node_is_back_up(Config) ->
 %% until the empty member runs, and the timeout lasts 10 seconds. A machine too
 %% slow for that fails the test with `election_timeout_fired_too_soon'.
 followers_elect_leader_when_dead_one_is_back_empty(Config) ->
+    dead_leader_is_back_empty(Config, fun (_Followers) -> ok end).
+
+%% The same, and each follower handles an ordinary Raft message after the empty
+%% member has started and before aten reports the node up: here a late answer to
+%% a pre-vote. The leader's id has not changed and its monitor is gone, but the
+%% follower must not monitor that id again before the leader itself has spoken:
+%% the monitor would hold, on a member that leads nothing, and `up' would then
+%% cancel the election timeout.
+followers_elect_leader_when_message_follows_the_empty_one(Config) ->
+    dead_leader_is_back_empty(
+      Config,
+      fun (Followers) ->
+              Late = #pre_vote_result{term = 0,
+                                      token = make_ref(),
+                                      vote_granted = false},
+              [begin
+                   ok = gen_statem:cast(F, Late),
+                   %% answered once Late is handled
+                   {pong, follower} = ra_server_proc:ping(F, 5000)
+               end || F <- Followers]
+      end).
+
+dead_leader_is_back_empty(Config, BeforeUp) ->
     {Peers, {ClusterName, LeaderNode} = Leader, Followers} =
         start_cluster_with_long_election_timeout(Config),
     FollowerNodes = [N || {_, N} <- Followers],
@@ -717,6 +742,7 @@ followers_elect_leader_when_dead_one_is_back_empty(Config) ->
               lists:all(fun (N) -> aten_beating(N, LeaderNode) end,
                         FollowerNodes)
       end, 50),
+    _ = BeforeUp(Followers),
     [ok = sys:resume({aten_detector, N}) || N <- FollowerNodes],
     await_condition(
       fun () ->
@@ -728,28 +754,62 @@ followers_elect_leader_when_dead_one_is_back_empty(Config) ->
         false -> ct:fail(election_timeout_fired_too_soon)
     end,
 
-    Elected = (catch await_condition(
-                       fun () ->
-                               lists:any(
-                                 fun (F) ->
-                                         {pong, leader} =:=
-                                             ra_server_proc:ping(F, 1000)
-                                 end, Followers)
-                       end, 300)),
-    ct:pal("elected ~p~n{follower, election_timeout_set, monitors_leader, "
-           "follows_dead_leader}:~n~p",
-           [Elected, [{F, election_timeout_set(F), monitors(F, Leader),
-                       follows(F, Leader)} || F <- Followers]]),
+    Elected = await_new_leader(Followers, Leader),
     stop_peers([EmptyPeer | lists:keydelete(LeaderNode, 1, Peers)]),
+    ?assertEqual(ok, Elected),
+    ok.
+
+%% The link to a silent leader drops, then heals. The noconnection DOWN takes
+%% the leader monitor away. Once the leader has spoken again, its followers must
+%% be covered as before: no election timeout, a monitor on the leader, and
+%% aten's registration for its node.
+%%
+%% The leader's node then dies while aten_detector is suspended on the
+%% followers' nodes: only that monitor can tell them.
+followers_monitor_leader_again_once_it_has_spoken(Config) ->
+    {Peers, {_, LeaderNode} = Leader, Followers} =
+        start_cluster_with_long_election_timeout(Config),
+    FollowerNodes = [N || {_, N} <- Followers],
+    silence_leader(Leader, Followers),
+    [true = erpc:call(N, erlang, disconnect_node, [LeaderNode])
+     || N <- FollowerNodes],
+    await_condition(
+      fun () ->
+              not lists:any(fun (F) -> monitors(F, Leader) end, Followers)
+      end, 50),
+    ?assert(lists:all(fun election_timeout_set/1, Followers)),
+
+    [pong = erpc:call(N, net_adm, ping, [LeaderNode]) || N <- FollowerNodes],
+    ok = sys:resume({aten_emitter, LeaderNode}),
+    ok = sys:resume(Leader),
+    {ok, _, Leader} = ra:process_command(Leader, banana),
+    await_condition(
+      fun () ->
+              lists:all(fun (F) ->
+                                monitors(F, Leader) andalso
+                                not election_timeout_set(F)
+                        end, Followers)
+      end, 50),
+    ?assert(lists:all(fun (F) -> follows(F, Leader) end, Followers)),
+    ?assert(lists:all(fun (F) -> aten_watches(F, LeaderNode) end, Followers)),
+
+    [ok = sys:suspend({aten_detector, N}) || N <- FollowerNodes],
+    ok = erpc:cast(LeaderNode, erlang, halt, []),
+    Elected = await_new_leader(Followers, Leader),
+    stop_peers(lists:keydelete(LeaderNode, 1, Peers)),
     ?assertEqual(ok, Elected),
     ok.
 
 %% ra adds aten's poll interval to its long election timeout, which then lasts
 %% 10 to 11 seconds. aten has read its own interval already, when it started:
 %% it still polls every second.
+%%
+%% global would answer a link that a case cuts by cutting others.
 start_cluster_with_long_election_timeout(Config) ->
     ClusterName = ?config(cluster_name, Config),
-    Peers = start_peers([s1,s2,s3], ?config(data_dir, Config)),
+    PrivDir = ?config(data_dir, Config),
+    Args = ["-kernel", "prevent_overlapping_partitions", "false"],
+    Peers = [start_peer(N, PrivDir, #{}, Args) || N <- [s1,s2,s3]],
     [ok = erpc:call(N, application, set_env, [aten, poll_interval, 10000])
      || {N, _} <- Peers],
     {ok, Started, []} = ra:start_cluster(?SYS, ClusterName,
@@ -776,6 +836,21 @@ silence_leader({_, LeaderNode} = Leader, Followers) ->
       fun () -> lists:all(fun election_timeout_set/1, Followers) end, 100),
     ?assert(lists:all(fun (F) -> monitors(F, Leader) end, Followers)).
 
+%% `ok' once a follower has become the leader
+await_new_leader(Followers, OldLeader) ->
+    IsLeader = fun (F) -> {pong, leader} =:= ra_server_proc:ping(F, 1000) end,
+    Elected = try
+                  await_condition(
+                    fun () -> lists:any(IsLeader, Followers) end, 300)
+              catch
+                  _:Reason -> Reason
+              end,
+    ct:pal("elected ~p~n{follower, election_timeout_set, monitors_old_leader, "
+           "follows_old_leader}:~n~p",
+           [Elected, [{F, election_timeout_set(F), monitors(F, OldLeader),
+                       follows(F, OldLeader)} || F <- Followers]]),
+    Elected.
+
 election_timeout_set(ServerId) ->
     {status, _, _, [_, _, _, _, Misc]} = sys:get_status(ServerId),
     [Set] = [V || {data, [{"State", {_, Data}}]} <- Misc,
@@ -793,6 +868,13 @@ follows(ServerId, Leader) ->
     {ok, #{leader_id := LeaderId}, _} = ra:member_overview(ServerId),
     LeaderId =:= Leader andalso
     {pong, follower} =:= ra_server_proc:ping(ServerId, 1000).
+
+%% is ServerId's process registered with aten, on its own node, for Node?
+aten_watches({Name, AtNode}, Node) ->
+    Pid = erpc:call(AtNode, erlang, whereis, [Name]),
+    %% #state.watchers
+    Watchers = element(6, sys:get_state({aten_detector, AtNode})),
+    is_map_key(Pid, maps:get(Node, Watchers, #{})).
 
 %% has the aten_detector of AtNode last reported Node as up?
 aten_node_up(AtNode, Node) ->
@@ -1667,12 +1749,15 @@ start_peer(N, PrivDir) ->
     start_peer(N, PrivDir, #{}).
 
 start_peer(N, PrivDir, SysCfg) ->
+    start_peer(N, PrivDir, SysCfg, []).
+
+start_peer(N, PrivDir, SysCfg, ExtraArgs) ->
     Dir0 = filename:join(PrivDir, N),
     Dir = "\"" ++ Dir0 ++ "\"",
     %Host = get_current_host(),
     Pa = [filename:dirname(code:which(App))
           || App <- [aten, gen_batch_server, seshat, ra]],
-    Args = ["-pa"] ++ Pa ++ ["-ra", "data_dir", Dir],
+    Args = ExtraArgs ++ ["-pa"] ++ Pa ++ ["-ra", "data_dir", Dir],
     ct:pal("starting child node ~ts with args ~ts", [N, Args]),
     {ok, P, S} = ?CT_PEER(#{name => N, args => Args}),
     ct:pal("started child node ~s", [S]),
