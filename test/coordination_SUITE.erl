@@ -52,6 +52,8 @@ all_tests() ->
      leaderboard_members_refreshed_by_snapshot,
      bench,
      disconnected_node_catches_up,
+     followers_wait_when_slow_leader_node_is_back_up,
+     followers_elect_leader_when_dead_one_is_back_empty,
      key_metrics,
      recover_from_checkpoint,
      segment_writer_or_wal_crash_follower,
@@ -653,6 +655,155 @@ disconnected_node_catches_up(Config) ->
     stop_peers(Peers),
     stop_peer(DownPeer),
     ok.
+
+%% The heartbeats of the leader's node are late, then come back, and the link
+%% never drops. aten reports the node down, then up: each follower sets an
+%% election timeout, then cancels it, as its leader monitor would tell it if
+%% the leader died.
+followers_wait_when_slow_leader_node_is_back_up(Config) ->
+    {Peers, {_, LeaderNode} = Leader, Followers} =
+        start_cluster_with_long_election_timeout(Config),
+    silence_leader(Leader, Followers),
+
+    ok = sys:resume({aten_emitter, LeaderNode}),
+    %% the leader is still suspended: only aten's `up' can cancel the timeout
+    await_condition(
+      fun () -> not lists:any(fun election_timeout_set/1, Followers) end, 50),
+    ?assert(lists:all(fun (F) -> follows(F, Leader) end, Followers)),
+    stop_peers(Peers),
+    ok.
+
+%% The leader's node stops beating, dies, and is back empty under the same name,
+%% all within the election timeout of its followers:
+%%
+%% 1. aten reports the leader's node down: each follower sets a long timeout;
+%% 2. the node dies. The noconnection DOWN takes the leader monitor away, and
+%%    leaves the timeout alone, as one is already set;
+%% 3. a new, empty member runs under the leader's name when aten reports the
+%%    node up.
+%%
+%% From then on nothing will tell the followers that their leader is gone: its
+%% node is up, and the member under its name is alive but leads nothing. The
+%% timeout of step 1 is their only way out, so step 3 must not cancel it.
+%%
+%% No step races another: the followers' aten_detector is suspended from step 2
+%% until the empty member runs, and the timeout lasts 10 seconds. A machine too
+%% slow for that fails the test with `election_timeout_fired_too_soon'.
+followers_elect_leader_when_dead_one_is_back_empty(Config) ->
+    {Peers, {ClusterName, LeaderNode} = Leader, Followers} =
+        start_cluster_with_long_election_timeout(Config),
+    FollowerNodes = [N || {_, N} <- Followers],
+
+    %% 1.
+    silence_leader(Leader, Followers),
+
+    %% 2.
+    ok = erpc:cast(LeaderNode, erlang, halt, []),
+    await_condition(
+      fun () ->
+              not lists:any(fun (F) -> monitors(F, Leader) end, Followers)
+      end, 50),
+    [ok = sys:suspend({aten_detector, N}) || N <- FollowerNodes],
+
+    %% 3.
+    [Tag, _Host] = string:split(atom_to_list(LeaderNode), "@"),
+    EmptyDir = filename:join(?config(data_dir, Config), "empty"),
+    {LeaderNode, _} = EmptyPeer = start_peer(list_to_atom(Tag), EmptyDir),
+    ok = ra:start_server(?SYS, ClusterName, Leader, {module, ?MODULE, #{}},
+                         [Leader | Followers]),
+    ?assertEqual({pong, follower}, ra_server_proc:ping(Leader, 5000)),
+    await_condition(
+      fun () ->
+              lists:all(fun (N) -> aten_beating(N, LeaderNode) end,
+                        FollowerNodes)
+      end, 50),
+    [ok = sys:resume({aten_detector, N}) || N <- FollowerNodes],
+    await_condition(
+      fun () ->
+              lists:all(fun (N) -> aten_node_up(N, LeaderNode) end,
+                        FollowerNodes)
+      end, 50),
+    case lists:all(fun (F) -> follows(F, Leader) end, Followers) of
+        true -> ok;
+        false -> ct:fail(election_timeout_fired_too_soon)
+    end,
+
+    Elected = (catch await_condition(
+                       fun () ->
+                               lists:any(
+                                 fun (F) ->
+                                         {pong, leader} =:=
+                                             ra_server_proc:ping(F, 1000)
+                                 end, Followers)
+                       end, 300)),
+    ct:pal("elected ~p~n{follower, election_timeout_set, monitors_leader, "
+           "follows_dead_leader}:~n~p",
+           [Elected, [{F, election_timeout_set(F), monitors(F, Leader),
+                       follows(F, Leader)} || F <- Followers]]),
+    stop_peers([EmptyPeer | lists:keydelete(LeaderNode, 1, Peers)]),
+    ?assertEqual(ok, Elected),
+    ok.
+
+%% ra adds aten's poll interval to its long election timeout, which then lasts
+%% 10 to 11 seconds. aten has read its own interval already, when it started:
+%% it still polls every second.
+start_cluster_with_long_election_timeout(Config) ->
+    ClusterName = ?config(cluster_name, Config),
+    Peers = start_peers([s1,s2,s3], ?config(data_dir, Config)),
+    [ok = erpc:call(N, application, set_env, [aten, poll_interval, 10000])
+     || {N, _} <- Peers],
+    {ok, Started, []} = ra:start_cluster(?SYS, ClusterName,
+                                         {module, ?MODULE, #{}},
+                                         server_ids(ClusterName, Peers)),
+    {ok, _, {_, LeaderNode} = Leader} = ra:members(hd(Started)),
+    Followers = Started -- [Leader],
+    await_condition(
+      fun () ->
+              lists:all(fun ({_, N} = F) ->
+                                aten_node_up(N, LeaderNode) andalso
+                                monitors(F, Leader) andalso
+                                not election_timeout_set(F)
+                        end, Followers)
+      end, 100),
+    {Peers, Leader, Followers}.
+
+%% Stops the messages of the leader, which cancel an election timeout, and the
+%% heartbeats of its node, until aten has made each follower set a timeout.
+silence_leader({_, LeaderNode} = Leader, Followers) ->
+    ok = sys:suspend(Leader),
+    ok = sys:suspend({aten_emitter, LeaderNode}),
+    await_condition(
+      fun () -> lists:all(fun election_timeout_set/1, Followers) end, 100),
+    ?assert(lists:all(fun (F) -> monitors(F, Leader) end, Followers)).
+
+election_timeout_set(ServerId) ->
+    {status, _, _, [_, _, _, _, Misc]} = sys:get_status(ServerId),
+    [Set] = [V || {data, [{"State", {_, Data}}]} <- Misc,
+                  {election_timeout_set, V} <- Data],
+    Set.
+
+%% does ServerId's process monitor the server Other?
+monitors({Name, Node}, Other) ->
+    Pid = erpc:call(Node, erlang, whereis, [Name]),
+    {monitors, Monitors} = erpc:call(Node, erlang, process_info,
+                                     [Pid, monitors]),
+    lists:member({process, Other}, Monitors).
+
+follows(ServerId, Leader) ->
+    {ok, #{leader_id := LeaderId}, _} = ra:member_overview(ServerId),
+    LeaderId =:= Leader andalso
+    {pong, follower} =:= ra_server_proc:ping(ServerId, 1000).
+
+%% has the aten_detector of AtNode last reported Node as up?
+aten_node_up(AtNode, Node) ->
+    %% #state.node_states
+    NodeStates = element(5, sys:get_state({aten_detector, AtNode})),
+    maps:get(Node, NodeStates, 1.0) < 0.99.
+
+%% does aten on AtNode get heartbeats from Node?
+aten_beating(AtNode, Node) ->
+    Probs = erpc:call(AtNode, aten_sink, get_failure_probabilities, []),
+    maps:get(Node, Probs, 1.0) < 0.99.
 
 nonvoter_catches_up(Config) ->
     PrivDir = ?config(data_dir, Config),

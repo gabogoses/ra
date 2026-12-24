@@ -889,7 +889,14 @@ follower(info, {node_event, Node, down}, State0) ->
     end;
 follower(info, {node_event, Node, up}, State) ->
     case leader_id(State) of
-        {_, Node} when State#state.election_timeout_set ->
+        %% `up' speaks for the node, not for the leader. Without the leader
+        %% monitor (its DOWN was received), the leader may be dead and its node
+        %% back with an empty member under the same name. No message and no aten
+        %% event would follow, so cancelling the timeout would leave this
+        %% follower with a dead leader for good. A leader that is alive cancels
+        %% it with its next append_entries, or answers the pre-vote with one.
+        {_, Node} when State#state.election_timeout_set andalso
+                       is_reference(State#state.leader_monitor) ->
             ?DEBUG("~ts: Leader node ~w is back up, cancelling pre-vote timeout",
                    [log_id(State), Node]),
             {keep_state,
