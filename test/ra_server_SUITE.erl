@@ -82,6 +82,10 @@ all() ->
      leader_server_leave_unblocks_machine_upgrade,
      leader_server_leave_does_not_upgrade_if_other_peer_still_lagging,
      leader_server_join_does_not_upgrade_for_new_unknown_version_peer,
+     leader_forgets_machine_version_of_disconnected_peer,
+     leader_server_leave_of_disconnected_peer_unblocks_machine_upgrade,
+     new_leader_asks_for_machine_versions_again,
+     machine_versions_kept_when_no_upgrade_is_pending,
      follower_cluster_change,
      follower_cluster_change_overwrite,
      leader_applies_new_cluster,
@@ -2590,6 +2594,106 @@ leader_server_join_does_not_upgrade_for_new_unknown_version_peer(_Config) ->
                                  false
                           end, Effects)),
     ok.
+
+%% N2 said that it knows version 1, then its node went away. It may come back on
+%% older code, which could not apply anything after the upgrade: the leader must
+%% not count on that answer when N3 gets version 1, and must ask N2 again.
+leader_forgets_machine_version_of_disconnected_peer(_Config) ->
+    N2Node = 'n2@lost',
+    N2 = {n2, N2Node},
+    N3 = ?N3,
+    State0 = #{cluster := Cluster0} =
+        machine_upgrade_state(?FUNCTION_NAME, #{N2 => 1, N3 => 0}),
+    State1 = ra_server:update_disconnected_peers(N2Node, nodedown, State0),
+    %% nothing else is forgotten, of N2 or of a peer that is still connected
+    ?assertEqual(Cluster0#{N2 => maps:remove(machine_version,
+                                             maps:get(N2, Cluster0))},
+                 maps:get(cluster, State1)),
+
+    {State2, []} = machine_version_reply(N3, 1, State1),
+    ?assertEqual([N2], asked_for_machine_version(ra_server:tick(State2))),
+
+    %% N2 is back on older code: the upgrade waits, and N2 is asked again
+    State3 = ra_server:update_disconnected_peers(N2Node, nodeup, State2),
+    {State4, []} = machine_version_reply(N2, 0, State3),
+    ?assertEqual([N2], asked_for_machine_version(ra_server:tick(State4))),
+
+    %% it has the new code
+    {_, [{next_event, cast, {command, {noop, _, 1}}}]} =
+        machine_version_reply(N2, 1, State4),
+    ok.
+
+%% A member that is gone for good does not hold the upgrade once it is removed.
+leader_server_leave_of_disconnected_peer_unblocks_machine_upgrade(_Config) ->
+    N2Node = 'n2@lost',
+    N2 = {n2, N2Node},
+    N3 = ?N3,
+    State0 = machine_upgrade_state(?FUNCTION_NAME, #{N2 => 1, N3 => 0}),
+    State1 = ra_server:update_disconnected_peers(N2Node, nodedown, State0),
+    {State2, []} = machine_version_reply(N3, 1, State1),
+    {leader, _, Effects} =
+        ra_server:handle_leader({command, {'$ra_leave', meta(), N2,
+                                           await_consensus}}, State2),
+    ?assertMatch([_], [V || {next_event, cast,
+                             {command, {noop, _, V}}} <- Effects, V == 1]),
+    ok.
+
+%% The peers' versions may come from an earlier leadership of this member, or
+%% from the cluster change of another leader, and be from before a restart on
+%% older code that this member did not hear of.
+new_leader_asks_for_machine_versions_again(_Config) ->
+    N2 = ?N2, N3 = ?N3,
+    State0 = machine_upgrade_state(?FUNCTION_NAME, #{N2 => 1, N3 => 1}),
+    {leader, State1, Effects} =
+        ra_server:handle_candidate(#request_vote_result{term = 5,
+                                                        vote_granted = true},
+                                   State0#{votes => 1}),
+    ?assertEqual([N2, N3], asked_for_machine_version(Effects)),
+
+    {State2, []} = machine_version_reply(N3, 1, State1),
+    {State3, []} = machine_version_reply(N2, 0, State2),
+    {_, [{next_event, cast, {command, {noop, _, 1}}}]} =
+        machine_version_reply(N2, 1, State3),
+    ok.
+
+%% The group already runs the leader's version: the peers' versions decide
+%% nothing, so none is forgotten and none is asked again.
+machine_versions_kept_when_no_upgrade_is_pending(_Config) ->
+    N2 = ?N2, N3 = ?N3,
+    #{cfg := Cfg} = State00 =
+        machine_upgrade_state(?FUNCTION_NAME, #{N2 => 1, N3 => 1}),
+    State0 = State00#{cfg => Cfg#cfg{effective_machine_version = 1}},
+    ?assertEqual(State0,
+                 ra_server:update_disconnected_peers(node(), nodedown, State0)),
+    {leader, State1, Effects} =
+        ra_server:handle_candidate(#request_vote_result{term = 5,
+                                                        vote_granted = true},
+                                   State0#{votes => 1}),
+    ?assertEqual([], asked_for_machine_version(Effects)),
+    ?assertEqual([], asked_for_machine_version(ra_server:tick(State1))),
+    ok.
+
+%% N1 leads or stands for election, on version 1, in a group that runs version
+%% 0. Versions is what the other two said of their own.
+machine_upgrade_state(Mod, Versions) ->
+    #{cfg := Cfg} = Base = base_state(3, Mod),
+    Peers = maps:map(fun (_, V) ->
+                             new_peer_with(#{next_index => 4, match_index => 3,
+                                             machine_version => V})
+                     end, Versions),
+    Base#{cfg => Cfg#cfg{machine_version = 1},
+          cluster => Peers#{?N1 => new_peer_with(#{next_index => 4,
+                                                   match_index => 3})}}.
+
+machine_version_reply(From, Version, State0) ->
+    Reply = #info_reply{from = From, term = 5, keys = [machine_version],
+                        info = #{machine_version => Version}},
+    {leader, State, Effects} = ra_server:handle_leader(Reply, State0),
+    {State, Effects}.
+
+asked_for_machine_version(Effects) ->
+    lists:sort([To || {send_rpc, To, #info_rpc{keys = [machine_version]}}
+                          <- Effects]).
 
 follower_cluster_change(_Config) ->
     N1 = ?N1, N2 = ?N2, N3 = ?N3, N4 = ?N4,

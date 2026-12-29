@@ -2606,6 +2606,19 @@ update_disconnected_peers(Node, nodeup, #{cluster := Peers} = State) ->
                             (_, Peer) ->
                                 Peer
                         end, Peers)};
+update_disconnected_peers(Node, nodedown,
+                          #{cfg := #cfg{machine_version = MacVer,
+                                        effective_machine_version = Effective},
+                            cluster := Peers} = State) when MacVer > Effective ->
+    %% A machine upgrade is still to come. A peer whose node is gone may come
+    %% back on older code: forget the version it gave, so that the upgrade
+    %% waits for a new answer. The tick asks for it.
+    State#{cluster => maps:map(
+                        fun ({_, PeerNode}, Peer) when PeerNode == Node ->
+                                maps:remove(machine_version, Peer);
+                            (_, Peer) ->
+                                Peer
+                        end, Peers)};
 update_disconnected_peers(_Node, _Status, State) ->
     State.
 
@@ -3253,11 +3266,18 @@ append_self(Self, Nodes) ->
             Cluster#{Self => new_peer()}
     end.
 
-initialise_peers(State = #{log := Log, cluster := Cluster0}) ->
+initialise_peers(State = #{cfg := Cfg, log := Log, cluster := Cluster0}) ->
     NextIdx = ra_log:next_index(Log),
+    %% When a machine upgrade is still to come, the new leader asks every peer
+    %% for its version again (post_election_effects/1). The ones it has may be
+    %% from before a peer restarted on older code: they date from an earlier
+    %% leadership, or came with the cluster change of another leader.
+    Keep = case Cfg#cfg.machine_version > Cfg#cfg.effective_machine_version of
+               true -> [voter_status];
+               false -> [voter_status, machine_version]
+           end,
     Cluster = maps:map(fun (_, Peer0) ->
-                               Peer1 = maps:with([voter_status,
-                                                  machine_version], Peer0),
+                               Peer1 = maps:with(Keep, Peer0),
                                Peer2 = Peer1#{next_index => NextIdx},
                                new_peer_with(Peer2)
                        end, Cluster0),
