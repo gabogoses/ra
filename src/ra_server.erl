@@ -3408,13 +3408,13 @@ apply_with({Idx, Term, {noop, CmdMeta, NextMacVer}},
                                 true;
                             _ -> ClusterChangePerm0
                         end,
-    put_counter(Cfg0, ?C_RA_SVR_METRIC_EFFECTIVE_MACHINE_VERSION, NextMacVer),
     %% can we understand the next machine version
     IsOk = MacVer >= NextMacVer,
     case NextMacVer > OldMacVer of
         true when IsOk ->
             %% discover the next module to use
             Module = ra_machine:which_module(Machine, NextMacVer),
+            put_counter(Cfg0, ?C_RA_SVR_METRIC_EFFECTIVE_MACHINE_VERSION, NextMacVer),
             Cfg = Cfg0#cfg{effective_machine_version = NextMacVer,
                            %% record this machine version "term"
                            machine_versions = [{Idx, NextMacVer} | MacVersions],
@@ -3441,6 +3441,7 @@ apply_with({Idx, Term, {noop, CmdMeta, NextMacVer}},
             ?DEBUG("~ts: unknown machine version ~b current ~b"
                    " cannot apply any further entries",
                    [LogId, NextMacVer, MacVer]),
+            put_counter(Cfg0, ?C_RA_SVR_METRIC_EFFECTIVE_MACHINE_VERSION, NextMacVer),
             Cfg = Cfg0#cfg{effective_machine_version = NextMacVer},
             State = State0#{cfg => Cfg},
             {CurModule, LastAppliedIdx, State,

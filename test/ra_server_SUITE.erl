@@ -69,6 +69,8 @@ all() ->
      leader_noop_operation_enables_cluster_change,
      leader_noop_increments_machine_version,
      follower_machine_version,
+     noop_with_older_machine_version_keeps_counter,
+     noop_with_unknown_machine_version_sets_counter,
      follower_install_snapshot_machine_version,
      recovery_checkpoint_reinitialises_aux_state,
      recovery_checkpoint_reinitialises_aux_state_same_version,
@@ -2146,6 +2148,59 @@ follower_machine_version(_Config) ->
                  log := _Log} = _State1, _Effects} =
     ra_server:handle_follower(written_evt(5, {4, 5}), State0),
     ok.
+
+%% The leader that appended the machine upgrade (index 4) is gone. The next one
+%% had it in its log but had not applied it, so its own first noop (index 5)
+%% carries the older version. The member stays on the newer version, and so must
+%% the counter that reports it.
+noop_with_older_machine_version_keeps_counter(_Config) ->
+    Mod = ?FUNCTION_NAME,
+    #{cfg := Cfg} = Base = base_state(3, Mod),
+    meck:expect(Mod, which_module, fun (_) -> Mod end),
+    meck:expect(Mod, apply, fun (_, {machine_version, 0, 1}, S) -> {S, ok} end),
+    Counter = counters:new(length(?RA_COUNTER_FIELDS), []),
+    State = Base#{cfg => Cfg#cfg{machine_version = 1, counter = Counter}},
+    Upgrade = #append_entries_rpc{entries = [{4, 5, {noop, meta(), 1}}],
+                                  term = 5, leader_id = ?N1,
+                                  prev_log_index = 3,
+                                  prev_log_term = 5,
+                                  leader_commit = 4},
+    {follower, #{cfg := #cfg{effective_machine_version = 1},
+                 last_applied := 4} = State1, _} =
+        ra_server:handle_follower(Upgrade, State),
+    ?assertEqual(1, effective_machine_version_counter(Counter)),
+
+    NewLeader = #append_entries_rpc{entries = [{5, 6, {noop, meta(), 0}}],
+                                    term = 6, leader_id = ?N2,
+                                    prev_log_index = 4,
+                                    prev_log_term = 5,
+                                    leader_commit = 5},
+    {follower, #{cfg := #cfg{effective_machine_version = 1},
+                 last_applied := 5}, _} =
+        ra_server:handle_follower(NewLeader, State1),
+    ?assertEqual(1, effective_machine_version_counter(Counter)),
+    ok.
+
+%% A member whose code does not know the new version stops applying entries, and
+%% its counter reports the version that stopped it.
+noop_with_unknown_machine_version_sets_counter(_Config) ->
+    #{cfg := Cfg} = Base = base_state(3, ?FUNCTION_NAME),
+    Counter = counters:new(length(?RA_COUNTER_FIELDS), []),
+    State = Base#{cfg => Cfg#cfg{machine_version = 0, counter = Counter}},
+    Aer = #append_entries_rpc{entries = [{4, 5, {noop, meta(), 1}},
+                                         {5, 6, {noop, meta(), 0}}],
+                              term = 6, leader_id = ?N2,
+                              prev_log_index = 3,
+                              prev_log_term = 5,
+                              leader_commit = 5},
+    {follower, #{cfg := #cfg{effective_machine_version = 1},
+                 last_applied := 3}, _} =
+        ra_server:handle_follower(Aer, State),
+    ?assertEqual(1, effective_machine_version_counter(Counter)),
+    ok.
+
+effective_machine_version_counter(Counter) ->
+    counters:get(Counter, ?C_RA_SVR_METRIC_EFFECTIVE_MACHINE_VERSION).
 
 follower_install_snapshot_machine_version(_Config) ->
     %% follower receives a snapshot with a higher machine version that it's current
