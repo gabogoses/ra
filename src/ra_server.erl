@@ -3669,9 +3669,9 @@ append_cluster_change(Cluster, From, ReplyMode,
             %% get_max_supported_machine_version/1. Without this, the
             %% upgrade could stay stuck indefinitely, since a peer that has
             %% already reported a machine version at parity with our own is
-            %% never re-queried again (see info_rpc_effects_for_peer/2) - so
-            %% simply removing the lagging peer would otherwise not by
-            %% itself produce a fresh `#info_reply{}' to trigger a recheck.
+            %% not asked again while its node stays up and this leader leads
+            %% (see info_rpc_effects_for_peer/2) - so removing the lagging
+            %% peer would not by itself produce the `#info_reply{}' to recheck.
             %% It is cheap and harmless to check on every cluster change
             %% (joins included, since a newly added member has no cached
             %% machine version yet and so can't raise the max supported
