@@ -56,6 +56,11 @@ all_tests() ->
      indexes_backward_compat,
      %% corrupt indexes recovery
      init_recover_corrupt_indexes,
+     %% a snapshot left without its indexes file
+     init_recover_missing_indexes,
+     promote_checkpoint_missing_indexes,
+     accept_snapshot_missing_indexes,
+     take_snapshot_no_live_indexes_writes_file,
      %% recovery checkpoint tests
      recovery_checkpoint_write_and_recover,
      recovery_checkpoint_deleted_when_snapshot_overtakes,
@@ -714,6 +719,124 @@ init_recover_corrupt_indexes(Config) ->
     after
         meck:unload(MockMod)
     end,
+    ok.
+
+%% The node goes down (kill -9, out of memory) after the snapshot data was
+%% written and before the indexes file was: the snapshot is valid, and the
+%% machine still says which entries below it are live.
+init_recover_missing_indexes(Config) ->
+    UId = ?config(uid, Config),
+    Machine = live_indexes_machine(),
+    try
+        ok = snapshot_without_indexes(snapshot, Machine, Config),
+        State = init_state(Config, Machine),
+        {55, 2} = ra_snapshot:current(State),
+        ?assertEqual({UId, 55, 5, [15, 10, 5]},
+                     ra_log_snapshot_state:read(ra_log_snapshot_state, UId)),
+        %% written back, the next start finds it
+        ?assertEqual({ok, [15, 10, 5]},
+                     ra_snapshot:indexes(ra_snapshot:current_snapshot_dir(State)))
+    after
+        meck:unload()
+    end,
+    ok.
+
+%% The same for a checkpoint, which only becomes a snapshot, and only then
+%% decides what the log keeps, after the restart.
+promote_checkpoint_missing_indexes(Config) ->
+    Machine = live_indexes_machine(),
+    try
+        ok = snapshot_without_indexes(checkpoint, Machine, Config),
+        State0 = init_state(Config, Machine),
+        {55, 2} = ra_snapshot:latest_checkpoint(State0),
+        {true, _State, [{bg_work, Fun, _}]} =
+            ra_snapshot:promote_checkpoint(60, State0),
+        Fun(),
+        receive
+            {ra_log_event, {snapshot_written, {55, 2}, Indexes, snapshot, _, _}} ->
+                ?assertEqual([15, 10, 5], Indexes)
+        after 1000 ->
+                  error(snapshot_event_timeout)
+        end
+    after
+        meck:unload()
+    end,
+    ok.
+
+%% The same for a snapshot received from the leader, which writes its indexes
+%% file only once the whole snapshot is on disk, and read back.
+accept_snapshot_missing_indexes(Config) ->
+    UId = ?config(uid, Config),
+    Machine = live_indexes_machine(),
+    Meta = meta(55, 2, [node()]),
+    MetaBin = term_to_binary(Meta),
+    Data = [<<(byte_size(MetaBin)):32/unsigned>>, MetaBin,
+            term_to_binary({state, [5, 10, 15]})],
+    Chunk = iolist_to_binary([<<"RASN", 1:8/unsigned,
+                                (erlang:crc32(Data)):32/integer>> | Data]),
+    try
+        State0 = init_state(Config, Machine),
+        {ok, State1} = ra_snapshot:begin_accept(Meta, State0),
+        meck:new(ra_log_snapshot, [passthrough]),
+        meck:expect(ra_log_snapshot, complete_accept,
+                    fun(C, S) ->
+                            {ok, _} = meck:passthrough([C, S]),
+                            exit(node_killed)
+                    end),
+        ?assertExit(node_killed,
+                    ra_snapshot:complete_accept(Chunk, 1, Machine, State1)),
+        meck:unload(ra_log_snapshot),
+        State = init_state(Config, Machine),
+        {55, 2} = ra_snapshot:current(State),
+        ?assertEqual({UId, 55, 5, [15, 10, 5]},
+                     ra_log_snapshot_state:read(ra_log_snapshot_state, UId))
+    after
+        meck:unload()
+    end,
+    ok.
+
+%% No live index is written down too, so that a missing file only ever means
+%% that it was not written yet.
+take_snapshot_no_live_indexes_writes_file(Config) ->
+    State0 = init_state(Config),
+    {State1, [{bg_work, Fun, _}]} =
+        ra_snapshot:begin_snapshot(meta(55, 2, [node()]), ?MACMOD,
+                                   ?FUNCTION_NAME, snapshot, State0),
+    Fun(),
+    receive
+        {ra_log_event, {snapshot_written, IdxTerm, [], snapshot, Size, _}} ->
+            State = ra_snapshot:complete_snapshot(IdxTerm, snapshot, [],
+                                                  Size, State1),
+            ?assertEqual({ok, []},
+                         ra_snapshot:indexes(
+                           ra_snapshot:current_snapshot_dir(State)))
+    after 1000 ->
+              error(snapshot_event_timeout)
+    end,
+    ok.
+
+live_indexes_machine() ->
+    MockMod = ra_missing_idx_test_machine,
+    meck:new(MockMod, [non_strict]),
+    meck:expect(MockMod, version, fun () -> 1 end),
+    meck:expect(MockMod, which_module, fun (_) -> MockMod end),
+    meck:expect(MockMod, live_indexes, fun ({state, Idxs}) -> Idxs end),
+    {machine, MockMod, #{}}.
+
+%% Takes one, and dies between its data and its indexes file.
+snapshot_without_indexes(Kind, {machine, Mod, _} = Machine, Config) ->
+    State0 = init_state(Config, Machine),
+    {_, [{bg_work, Fun, _}]} =
+        ra_snapshot:begin_snapshot(meta(55, 2, [node()]), Mod,
+                                   {state, [5, 10, 15]}, Kind, State0),
+    meck:new(ra_log_snapshot, [passthrough]),
+    meck:expect(ra_log_snapshot, write,
+                fun(Dir, M, S, Sync) ->
+                        {ok, _} = meck:passthrough([Dir, M, S, Sync]),
+                        exit(node_killed)
+                end),
+    ?assertExit(node_killed, Fun()),
+    meck:unload(ra_log_snapshot),
     ok.
 
 %% Test writing and recovering from a recovery checkpoint

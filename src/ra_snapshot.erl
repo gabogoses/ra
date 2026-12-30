@@ -289,14 +289,7 @@ find_snapshots(#?MODULE{uid = UId,
                                error:undef ->
                                    undefined
                            end,
-            Indexes = case indexes(Current) of
-                          {ok, Idxs} ->
-                              Idxs;
-                          {error, Err} ->
-                              recover_indexes(
-                                UId, Module, Machine,
-                                Current, Err)
-                      end,
+            Indexes = read_indexes(UId, Module, Machine, Current),
             SmallestLiveIdx = case ra_seq:first(Indexes) of
                                   undefined ->
                                       Idx+1;
@@ -312,8 +305,20 @@ find_snapshots(#?MODULE{uid = UId,
                           snapshot_size = SnapshotSize}
     end.
 
+%% The live indexes of a snapshot on disk. Its indexes file is written after the
+%% snapshot itself and is never synced, so a node that goes down can leave a
+%% valid snapshot with a corrupt indexes file, or with none. Neither says that
+%% nothing is live: only the machine state does.
+read_indexes(UId, Module, Machine, SnapDir) ->
+    case indexes(SnapDir) of
+        {ok, Idxs} ->
+            Idxs;
+        {error, Err} ->
+            recover_indexes(UId, Module, Machine, SnapDir, Err)
+    end.
+
 recover_indexes(UId, Module, Machine, SnapDir, Err) ->
-    ?WARN("ra_snapshot: ~ts: indexes file corrupt "
+    ?WARN("ra_snapshot: ~ts: indexes file missing or corrupt "
           "(~w), recovering from snapshot",
           [UId, Err]),
     case Module:recover(SnapDir) of
@@ -600,16 +605,13 @@ begin_snapshot(#{index := Idx,
                         LiveIndexes =
                             case PostPrepareEqualsMacState of
                                 true ->
-                                    case ra_machine:live_indexes(MacMod, Ref) of
-                                        [] ->
-                                            [];
-                                        LI ->
-                                            ok = write_indexes(SnapDir, LI),
-                                            LI
-                                    end;
+                                    ra_machine:live_indexes(MacMod, Ref);
                                 false ->
                                     LiveIndexes0
                             end,
+                        %% written when nothing is live too: a missing file
+                        %% only ever means that it was not written
+                        ok = write_indexes(SnapDir, LiveIndexes),
 
                         %% Snapshots must be fsync'd. Checkpoints skip fsync
                         %% and are synced later when promoted to snapshots.
@@ -633,7 +635,9 @@ begin_snapshot(#{index := Idx,
 -spec promote_checkpoint(Idx :: ra_index(), State0 :: state()) ->
     {boolean(), State :: state(), Effects :: [effect()]}.
 promote_checkpoint(PromotionIdx,
-                   #?MODULE{module = Mod,
+                   #?MODULE{uid = UId,
+                            module = Mod,
+                            machine = Machine,
                             sync_server = SyncServer,
                             snapshot_directory = SnapDir,
                             checkpoint_directory = CheckpointDir,
@@ -657,12 +661,7 @@ promote_checkpoint(PromotionIdx,
                           ok = ra_file:rename(Checkpoint, Snapshot),
                           _ = ra_lib:sync_dir(CheckpointDir),
                           _ = ra_lib:sync_dir(SnapDir),
-                          Indexes = case indexes(Snapshot) of
-                                        {ok, Idxs} ->
-                                            Idxs;
-                                        _ ->
-                                            []
-                                    end,
+                          Indexes = read_indexes(UId, Mod, Machine, Snapshot),
                           EndTime = erlang:monotonic_time(),
                           Duration = erlang:convert_time_unit(EndTime - StartTime,
                                                               native, millisecond),
@@ -1018,7 +1017,7 @@ write_indexes(Dir, Indexes) ->
     File = filename:join(Dir, <<"indexes">>),
     Data = term_to_binary(Indexes),
     Crc = erlang:crc32(Data),
-    %% Skip fsync here. The indexes file  recoverable from the
+    %% Skip fsync here. The indexes file is recoverable from the
     %% snapshot data if lost.
     ra_lib:write_file(File, [<<?IDX_MAGIC,
                                ?IDX_VERSION:8/unsigned,
@@ -1052,9 +1051,6 @@ indexes(Dir) ->
                 _:_ ->
                     {error, invalid_format}
             end;
-        {error, enoent} ->
-            %% no indexes
-            {ok, []};
         Err ->
             Err
     end.
