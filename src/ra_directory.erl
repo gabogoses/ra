@@ -84,16 +84,24 @@ register_name(#{directory := Directory,
                                   ClusterName}),
     case uid_of(System, ServerName) of
         undefined ->
-            ok = dets:insert(DirRev, {ServerName, UId});
+            store_name(DirRev, ServerName, UId);
         UId ->
             %% no need to insert into dets table if already there
             ok;
         OtherUId ->
-            ok = dets:insert(DirRev, {ServerName, UId}),
+            ok = store_name(DirRev, ServerName, UId),
             ?WARN("ra server with name ~ts UId ~s replaces prior UId ~s",
                   [ServerName, UId, OtherUId]),
             ok
     end.
+
+%% Synced, as the config and the log of the server are: dets saves by itself
+%% only up to a second later. A name lost to a crash loses the server, for the
+%% WAL recovery drops the entries of a UId that is not registered. It happens
+%% once in the life of a server.
+store_name(DirRev, ServerName, UId) ->
+    ok = dets:insert(DirRev, {ServerName, UId}),
+    ok = dets:sync(DirRev).
 
 -spec unregister_name(atom() | ra_system:names(), ra_uid()) -> ra_uid().
 unregister_name(System, UId) when is_atom(System) ->

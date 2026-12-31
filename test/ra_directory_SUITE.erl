@@ -32,7 +32,8 @@ all_tests() ->
      basics,
      persistence,
      unregister_replaced_name,
-     unregister_name_by_key
+     unregister_name_by_key,
+     registered_name_survives_kill
     ].
 
 groups() ->
@@ -143,3 +144,30 @@ unregister_name_by_key(_Config) ->
     ?assertEqual(undefined, ra_directory:uid_of(?SYS, test4)),
     ?assertEqual(undefined, ra_directory:name_of(?SYS, UId2)),
     ok.
+
+%% A member whose name is lost is lost: its entries are dropped as the WAL is
+%% recovered. So a name is on disk before
+%% `register_name/6' returns, as the member's config and its log are.
+registered_name_survives_kill(Config) ->
+    ok = ra_directory:init(?SYS),
+    UId = atom_to_binary(?FUNCTION_NAME),
+    UId2 = <<UId/binary, "2">>,
+    ok = ra_directory:register_name(?SYS, UId, self(), undefined, test5,
+                                    <<"name">>),
+    ?assertEqual([{test5, UId}], names_after_kill(test5, Config)),
+    %% the name registered again, with another UId
+    ok = ra_directory:register_name(?SYS, UId2, self(), undefined, test5,
+                                    <<"name">>),
+    ?assertEqual([{test5, UId2}], names_after_kill(test5, Config)),
+    ok.
+
+%% What the next start would find: the file as it is now, which nobody closed.
+names_after_kill(Name, Config) ->
+    #{data_dir := Dir} = ra_system:fetch(?SYS),
+    Copy = filename:join(?config(priv_dir, Config), "names_after_kill.dets"),
+    {ok, _} = file:copy(filename:join(Dir, "names.dets"), Copy),
+    {ok, Tab} = dets:open_file(?FUNCTION_NAME, [{file, Copy}]),
+    Found = dets:lookup(Tab, Name),
+    ok = dets:close(Tab),
+    ok = file:delete(Copy),
+    Found.
